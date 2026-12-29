@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "token_monitor": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/index.mjs"]
+    }
+  }
+}
