@@ -12,6 +12,9 @@ const APP_HTML_PATH = path.resolve(__dirname, '../ui/app.html');
 const BRAIN_DIR =
   process.env.AGY_BRAIN_DIR ||
   path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+const SUMMARIES_DB_PATH =
+  process.env.AGY_SUMMARIES_DB ||
+  path.join(os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
 const CONFIG_PATH =
   process.env.AGY_TOKEN_MONITOR_CONFIG ||
   path.join(
@@ -141,13 +144,88 @@ function getWeeklyResetWindow(now, resetCfg) {
 // File-level cache keyed by transcript path -> { mtimeMs, size, parsed }
 const transcriptCache = new Map();
 
-// Short-lived cache for ConversationService metadata (title + projectId)
+// Short-lived cache for conversation metadata (title + projectId + workspaceName)
 let convMetaCache = {
   fetchedAt: 0,
   byId: new Map(),
   source: 'offline',
 };
-const CONV_META_TTL_MS = 10_000;
+const CONV_META_TTL_MS = 5_000;
+
+let sqliteModulePromise = null;
+async function getSqliteModule() {
+  if (!sqliteModulePromise) {
+    sqliteModulePromise = import('node:sqlite').catch(() => null);
+  }
+  return sqliteModulePromise;
+}
+
+function extractWorkspaceNameFromUris(rawUris) {
+  if (!rawUris) return '';
+  let arr = [];
+  if (Array.isArray(rawUris)) {
+    arr = rawUris;
+  } else if (typeof rawUris === 'string') {
+    try {
+      const parsed = JSON.parse(rawUris);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = [rawUris];
+    }
+  }
+  for (const uri of arr) {
+    if (typeof uri !== 'string' || !uri.trim()) continue;
+    let decoded = uri.trim();
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // keep raw
+    }
+    decoded = decoded.replace(/^file:\/+/i, '').replace(/[\\/]+$/, '');
+    const parts = decoded.split(/[\\/]/).filter(Boolean);
+    const last = parts[parts.length - 1] || '';
+    if (last && !last.startsWith('.')) return last;
+  }
+  return '';
+}
+
+async function loadMetadataFromSqlite() {
+  const byId = new Map();
+  if (!fs.existsSync(SUMMARIES_DB_PATH)) return byId;
+  const sqlite = await getSqliteModule();
+  if (!sqlite?.DatabaseSync) return byId;
+
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    const rows = db
+      .prepare(
+        'SELECT conversation_id, title, preview, project_id, workspace_uris FROM conversation_summaries',
+      )
+      .all();
+    for (const r of rows) {
+      const id = String(r.conversation_id || '').trim();
+      if (!id) continue;
+      const title = String(r.title || '').trim() || String(r.preview || '').trim();
+      const projectId = String(r.project_id || '').trim() || 'outside-of-project';
+      const workspaceName = extractWorkspaceNameFromUris(r.workspace_uris);
+      byId.set(id, {
+        title,
+        projectId,
+        workspaceName,
+      });
+    }
+  } catch {
+    // Ignore SQLite read errors (e.g. sandboxed test environments)
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+  return byId;
+}
 
 async function fetchConversationMetadata() {
   const now = Date.now();
@@ -155,59 +233,71 @@ async function fetchConversationMetadata() {
     return convMetaCache;
   }
 
+  // 1. Primary source: local SQLite conversation_summaries.db (fast, offline, includes workspace_uris)
+  const byId = await loadMetadataFromSqlite();
+  let source = byId.size > 0 ? 'sqlite' : 'offline';
+
+  // 2. Secondary / supplement source: Antigravity ConversationService API (when env vars exist)
   const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!addr || !csrf) {
-    return convMetaCache;
+  if (addr && csrf) {
+    let pageToken = '';
+    try {
+      let apiCount = 0;
+      for (let page = 0; page < 15; page++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        try {
+          const body = { pageSize: 100, includeArchived: true };
+          if (pageToken) body.pageToken = pageToken;
+          const res = await fetch(
+            `http://${addr}/product.v1.ConversationService/ListConversations`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Connect-Protocol-Version': '1',
+                'x-antigravity-csrf-token': csrf,
+              },
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            },
+          );
+          if (!res.ok) break;
+          const data = await res.json();
+          const list = Array.isArray(data.conversations) ? data.conversations : [];
+          for (const c of list) {
+            if (!c?.id) continue;
+            apiCount += 1;
+            const prev = byId.get(c.id);
+            const rawTitle = (c.annotations?.title || '').trim();
+            const rawSummary = (c.state?.summary || '').trim();
+            const projectId =
+              (c.metadata?.projectId || '').trim() ||
+              prev?.projectId ||
+              'outside-of-project';
+            byId.set(c.id, {
+              title: rawTitle || prev?.title || rawSummary || '',
+              projectId,
+              workspaceName: prev?.workspaceName || '',
+            });
+          }
+          if (!data.nextPageToken) break;
+          pageToken = data.nextPageToken;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (apiCount > 0) {
+        source = source === 'sqlite' ? 'sqlite+api' : 'api';
+      }
+    } catch {
+      // Keep SQLite metadata or previous cache
+    }
   }
 
-  const byId = new Map();
-  let pageToken = '';
-  try {
-    for (let page = 0; page < 15; page++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2500);
-      try {
-        const body = { pageSize: 100, includeArchived: true };
-        if (pageToken) body.pageToken = pageToken;
-        const res = await fetch(
-          `http://${addr}/product.v1.ConversationService/ListConversations`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Connect-Protocol-Version': '1',
-              'x-antigravity-csrf-token': csrf,
-            },
-            body: JSON.stringify(body),
-            signal: controller.signal,
-          },
-        );
-        if (!res.ok) break;
-        const data = await res.json();
-        const list = Array.isArray(data.conversations) ? data.conversations : [];
-        for (const c of list) {
-          if (!c?.id) continue;
-          const rawTitle = (c.annotations?.title || '').trim();
-          const rawSummary = (c.state?.summary || '').trim();
-          const projectId = (c.metadata?.projectId || '').trim() || 'outside-of-project';
-          byId.set(c.id, {
-            title: rawTitle || rawSummary || '',
-            projectId,
-            archived: Boolean(c.annotations?.archived),
-          });
-        }
-        if (!data.nextPageToken) break;
-        pageToken = data.nextPageToken;
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-    if (byId.size > 0) {
-      convMetaCache = { fetchedAt: now, byId, source: 'api' };
-    }
-  } catch {
-    // Keep previous cache or fall back to offline parsing
+  if (byId.size > 0) {
+    convMetaCache = { fetchedAt: now, byId, source };
   }
   return convMetaCache;
 }
@@ -244,11 +334,18 @@ function inferProjectNameFromText(text) {
     ) {
       continue;
     }
-    const name = (m[2] || '').trim().replace(/\\+$/, '');
+    let name = (m[2] || '').trim().replace(/[\\`"'）)】\]]+$/g, '');
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // keep raw
+    }
+    // Cut off trailing punctuation/prose accidentally captured from markdown or sentences
+    name = name.split(/[`'"）)】\]，。；,;!！?？]/)[0].trim();
     if (
       !name ||
       name.startsWith('.') ||
-      name.length > 64 ||
+      name.length > 48 ||
       IGNORED_PROJECT_NAMES.has(name.toLowerCase())
     ) {
       continue;
@@ -472,7 +569,7 @@ async function collectStats(requestedConversationId, requestedProjectId) {
 
   rawConversations.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  // Vote inferred project folder names per projectId
+  // Vote workspace / inferred project folder names per projectId
   const projectNameVotes = new Map();
   const conversations = rawConversations.map((c) => {
     const meta = metaResult.byId.get(c.id);
@@ -480,10 +577,13 @@ async function collectStats(requestedConversationId, requestedProjectId) {
       meta?.projectId ||
       (c.inferredProject ? `local:${c.inferredProject}` : 'outside-of-project');
     const title = (meta?.title || c.fallbackTitle || `会话 ${c.id.slice(0, 8)}`).trim();
-    if (c.inferredProject && projectId !== 'outside-of-project') {
+    const candidateName = meta?.workspaceName || c.inferredProject || '';
+    if (candidateName && projectId !== 'outside-of-project') {
       if (!projectNameVotes.has(projectId)) projectNameVotes.set(projectId, new Map());
       const m = projectNameVotes.get(projectId);
-      m.set(c.inferredProject, (m.get(c.inferredProject) || 0) + 1);
+      // Give workspace_uris from SQLite higher weight than regex inference
+      const weight = meta?.workspaceName ? 5 : 1;
+      m.set(candidateName, (m.get(candidateName) || 0) + weight);
     }
     return {
       ...c,

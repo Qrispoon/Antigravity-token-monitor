@@ -1,7 +1,7 @@
 {
   "name": "token-monitor",
   "displayName": "Token 监控",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "实时监控 Antigravity 单次调用、当前会话、今日、本周重置周期及按项目维度的 Token 消耗与缓存命中率。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
